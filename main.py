@@ -6,24 +6,27 @@ QuickDraws — рисование поверх любых окон в Windows.
     Ctrl+Alt+D — вкл/выкл рисование
     Ctrl+Alt+Z — отменить последнюю фигуру
     Ctrl+Alt+X — очистить всё
-    P / L / A / R / E / C / X — ручка / линия / стрелка / прямоугольник /
-                                эллипс / окружность / ластик (пока включено рисование)
+    P / A / R / E / X / H / L — ручка / стрелка / прямоугольник / эллипс /
+                                ластик / рука / лазер (пока включено рисование)
     D — пунктир вкл/выкл (пока включено рисование)
-Shift при рисовании прямоугольника/эллипса — квадрат/круг.
+Shift: ручка и стрелка — прямая линия; прямоугольник/эллипс — квадрат/круг;
+       рука — выделение прямоугольной области (как в Paint).
 """
 import contextlib
 import math
+import os
 import sys
+import threading
 from dataclasses import dataclass, field
 from typing import List
 
 from PyQt5.QtCore import (
-    QAbstractNativeEventFilter, QPointF, QRect, QRectF, QSettings, Qt, QTimer,
-    pyqtSignal,
+    QAbstractNativeEventFilter, QObject, QPointF, QRect, QRectF, QSettings,
+    QSizeF, Qt, QTimer, QUrl, pyqtSignal,
 )
 from PyQt5.QtGui import (
-    QColor, QCursor, QImage, QKeySequence, QPageSize, QPainter, QPainterPath,
-    QPen, QPolygonF,
+    QColor, QCursor, QDesktopServices, QIcon, QImage, QKeySequence, QPageSize,
+    QPainter, QPainterPath, QPen, QPolygonF,
 )
 from PyQt5.QtPrintSupport import QPrinter
 from PyQt5.QtWidgets import (
@@ -32,7 +35,16 @@ from PyQt5.QtWidgets import (
     QLabel, QLayout, QMessageBox, QPushButton, QSlider, QVBoxLayout, QWidget,
 )
 
+import updater
+from version import __version__
+
 IS_WIN = sys.platform == "win32"
+
+
+def resource_path(name: str) -> str:
+    """Путь к файлу ресурса: и из исходников, и внутри собранного .exe."""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, name)
 
 MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, MOD_NOREPEAT = 0x1, 0x2, 0x4, 0x8, 0x4000
 WM_HOTKEY = 0x0312
@@ -70,33 +82,124 @@ def shift_down() -> bool:
 # ----------------------------------------------------------------- фигуры
 @dataclass
 class Shape:
-    kind: str        # pen / line / arrow / rect / ellipse / circle / eraser
+    kind: str        # pen / arrow / rect / ellipse / eraser / laser / move
     color: QColor
     width: int
     dashed: bool
     pts: List[QPointF] = field(default_factory=list)
+    straight: bool = False       # ручка/стрелка с Shift — прямая линия
+    img: object = None           # move: перенесённые пиксели
+    sil: object = None           # move: силуэт для вырезания (None = весь прямоугольник)
+    src: object = None           # move: исходная позиция (логические координаты)
+    off: object = None           # move: смещение
 
 
-def draw_shape(p: QPainter, s: Shape, white_erase: bool = False):
-    """Рисует фигуру. Ластик стирает (Clear); при экспорте в PDF — белая линия."""
+@dataclass
+class Selection:
+    """Поднятый над слоем фрагмент, который можно двигать («рука»)."""
+    img: QImage
+    sil: object
+    src: QPointF
+    off: QPointF
+    bordered: bool               # True — выделенная область (рамка), False — компонента
+
+    def rect(self) -> QRectF:
+        dpr = self.img.devicePixelRatio()
+        return QRectF(self.src + self.off,
+                      QSizeF(self.img.width() / dpr, self.img.height() / dpr))
+
+
+def _path(pts):
+    path = QPainterPath(pts[0])
+    for pt in pts[1:]:
+        path.lineTo(pt)
+    return path
+
+
+def draw_move(p: QPainter, s: Shape, export: bool):
+    dpr = s.img.devicePixelRatio()
+    size = QSizeF(s.img.width() / dpr, s.img.height() / dpr)
+    p.save()
+    if export:                      # PDF: фон белый, поэтому «вырезаем» белым
+        if s.sil is None:
+            p.fillRect(QRectF(s.src, size), Qt.white)
+        else:
+            p.drawImage(s.src, s.sil)
+    else:
+        if s.sil is None:
+            p.setCompositionMode(QPainter.CompositionMode_Clear)
+            p.fillRect(QRectF(s.src, size), Qt.black)
+        else:
+            p.setCompositionMode(QPainter.CompositionMode_DestinationOut)
+            p.drawImage(s.src, s.sil)
+    p.restore()
+    p.drawImage(s.src + s.off, s.img)
+
+
+def draw_laser(p: QPainter, s: Shape):
+    core = max(2.0, s.width * 0.6)
+    layers = [(core * 5.0, QColor(255, 0, 40, 35)),
+              (core * 3.4, QColor(255, 0, 40, 70)),
+              (core * 2.2, QColor(255, 10, 40, 130)),
+              (core * 1.4, QColor(255, 40, 60, 225)),
+              (core * 0.7, QColor(255, 205, 205, 255))]
+    p.setBrush(Qt.NoBrush)
+    for w, col in layers:
+        p.setPen(QPen(col, w, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        if len(s.pts) == 1:
+            p.drawPoint(s.pts[0])
+        else:
+            p.drawPath(_path(s.pts))
+
+
+def draw_arrow_head(p: QPainter, s: Shape, pts, pen: QPen):
+    b = pts[-1]
+    ref = pts[0]
+    need = 8 + s.width
+    for q in reversed(pts):
+        if math.hypot(b.x() - q.x(), b.y() - q.y()) >= need:
+            ref = q
+            break
+    if math.hypot(b.x() - ref.x(), b.y() - ref.y()) < 1:
+        return
+    ang = math.atan2(b.y() - ref.y(), b.x() - ref.x())
+    size = 10 + s.width * 2
+    spread = math.radians(25)
+    p1 = QPointF(b.x() - size * math.cos(ang - spread),
+                 b.y() - size * math.sin(ang - spread))
+    p2 = QPointF(b.x() - size * math.cos(ang + spread),
+                 b.y() - size * math.sin(ang + spread))
+    pen = QPen(pen)
+    pen.setStyle(Qt.SolidLine)
+    p.setPen(pen)
+    p.setBrush(s.color)
+    p.drawPolygon(QPolygonF([b, p1, p2]))
+
+
+def draw_shape(p: QPainter, s: Shape, export: bool = False):
+    """Рисует фигуру. export=True — для PDF (белый фон: ластик рисуется белым)."""
+    if s.kind == "move":
+        draw_move(p, s, export)
+        return
     if not s.pts:
         return
     a, b = s.pts[0], s.pts[-1]
 
+    if s.kind == "laser":
+        draw_laser(p, s)
+        return
+
     if s.kind == "eraser":
-        pen = QPen(Qt.white if white_erase else Qt.black, s.width,
+        pen = QPen(Qt.white if export else Qt.black, s.width,
                    Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
         p.save()
         p.setPen(pen)
-        if not white_erase:
+        if not export:
             p.setCompositionMode(QPainter.CompositionMode_Clear)
         if len(s.pts) == 1:
             p.drawPoint(a)
         else:
-            path = QPainterPath(a)
-            for pt in s.pts[1:]:
-                path.lineTo(pt)
-            p.drawPath(path)
+            p.drawPath(_path(s.pts))
         p.restore()
         return
 
@@ -107,50 +210,27 @@ def draw_shape(p: QPainter, s: Shape, white_erase: bool = False):
     p.setPen(pen)
     p.setBrush(Qt.NoBrush)
 
-    if s.kind == "pen":
-        if len(s.pts) == 1:
+    if s.kind in ("pen", "arrow"):
+        pts = [a, b] if (s.straight and len(s.pts) > 1) else s.pts
+        if len(pts) == 1:
             p.drawPoint(a)
-            return
-        path = QPainterPath(a)
-        for pt in s.pts[1:]:
-            path.lineTo(pt)
-        p.drawPath(path)
-    elif s.kind == "line":
-        p.drawLine(a, b)
-    elif s.kind == "arrow":
-        p.drawLine(a, b)
-        ang = math.atan2(b.y() - a.y(), b.x() - a.x())
-        size = 10 + s.width * 2
-        spread = math.radians(25)
-        p1 = QPointF(b.x() - size * math.cos(ang - spread),
-                     b.y() - size * math.sin(ang - spread))
-        p2 = QPointF(b.x() - size * math.cos(ang + spread),
-                     b.y() - size * math.sin(ang + spread))
-        pen.setStyle(Qt.SolidLine)
-        p.setPen(pen)
-        p.setBrush(s.color)
-        p.drawPolygon(QPolygonF([b, p1, p2]))
+        else:
+            p.drawPath(_path(pts))
+            if s.kind == "arrow":
+                draw_arrow_head(p, s, pts, pen)
     elif s.kind == "rect":
         p.drawRect(QRectF(a, b).normalized())
     elif s.kind == "ellipse":
         p.drawEllipse(QRectF(a, b).normalized())
-    elif s.kind == "circle":
-        r = math.hypot(b.x() - a.x(), b.y() - a.y())
-        p.drawEllipse(a, r, r)
 
 
 def dirty_rect(s: Shape, last_only: bool = False) -> QRect:
     """Область экрана, которую нужно перерисовать для фигуры."""
     m = s.width * 2 + 30
-    if s.kind == "circle":
-        a, b = s.pts[0], s.pts[-1]
-        r = math.hypot(b.x() - a.x(), b.y() - a.y())
-        rect = QRectF(a.x() - r, a.y() - r, 2 * r, 2 * r)
-    else:
-        pts = s.pts[-2:] if last_only else s.pts
-        xs = [q.x() for q in pts]
-        ys = [q.y() for q in pts]
-        rect = QRectF(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+    pts = s.pts[-2:] if last_only else s.pts
+    xs = [q.x() for q in pts]
+    ys = [q.y() for q in pts]
+    rect = QRectF(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
     return rect.adjusted(-m, -m, m, m).toAlignedRect()
 
 
@@ -185,7 +265,16 @@ class Overlay(QWidget):
         self._dirty_prev = QRect()
         self._raw_end = QPointF()
 
-        # Слой с уже нарисованным: нужен, чтобы ластик мог стирать пиксели.
+        # «рука»
+        self.sel: Selection = None   # поднятый фрагмент
+        self.dragging = False
+        self.drag_start = QPointF()
+        self.drag_off0 = QPointF()
+        self.selecting = False       # тянем рамку выделения
+        self.band: QRectF = None
+        self.band_start = QPointF()
+
+        # Слой с уже нарисованным: нужен, чтобы ластик и «рука» работали с пикселями.
         self.cache = self._new_cache()
 
         # Опрос Shift: окно без фокуса не получает события клавиатуры.
@@ -238,29 +327,221 @@ class Overlay(QWidget):
         self.show()
         self.set_drawing(False)
 
+    def _update_cursor(self):
+        if not self.drawing:
+            self.setCursor(QCursor(Qt.ArrowCursor))
+        elif self.tool == "hand":
+            self.setCursor(QCursor(Qt.ClosedHandCursor if self.dragging
+                                   else Qt.OpenHandCursor))
+        else:
+            self.setCursor(QCursor(Qt.CrossCursor))
+
     def set_drawing(self, on: bool):
-        self.drawing = on
         if not on:
+            self.commit_selection()
             self.hover = None
             self.current = None
+            self.selecting = False
+            self.band = None
             self.shift_timer.stop()
+        self.drawing = on
         self._apply_click_through(not on)
-        self.setCursor(QCursor(Qt.CrossCursor if on else Qt.ArrowCursor))
+        self._update_cursor()
         self.update()
         self.interacted.emit()
 
+    def set_tool(self, key: str):
+        self.commit_selection()
+        self.tool = key
+        self.selecting = False
+        self.band = None
+        if key != "eraser":
+            self._set_hover(None)
+        self._update_cursor()
+        self.update()
+
     # --- действия ---
     def undo(self):
+        if self.sel is not None:
+            self.cancel_selection()
+            return
         if self.shapes:
             self.shapes.pop()
             self._rebuild_cache()
 
     def clear(self):
+        self.sel = None
+        self.dragging = False
         self.shapes.clear()
         self.current = None
         self._rebuild_cache()
 
-    # --- Shift: квадрат / круг ---
+    # --- «рука»: выделение и перенос ---
+    def commit_selection(self):
+        """Закрепляет поднятый фрагмент на новом месте."""
+        s = self.sel
+        if s is None:
+            return
+        self.sel = None
+        self.dragging = False
+        p = QPainter(self.cache)
+        if s.off.isNull():                       # не двигали — просто вернуть на место
+            p.drawImage(s.src, s.img)
+        else:
+            self.shapes.append(Shape("move", QColor(), 0, False, [],
+                                     img=s.img, sil=s.sil, src=s.src, off=s.off))
+            p.drawImage(s.src + s.off, s.img)
+        p.end()
+        self.update()
+
+    def cancel_selection(self):
+        s = self.sel
+        if s is None:
+            return
+        self.sel = None
+        self.dragging = False
+        p = QPainter(self.cache)
+        p.drawImage(s.src, s.img)
+        p.end()
+        self.update()
+        self._update_cursor()
+
+    def _lift_rect(self, rect: QRectF):
+        """Вырезает прямоугольную область из слоя (как «Выделить» в Paint)."""
+        dpr = self.cache.devicePixelRatio()
+        dev = QRect(int(rect.x() * dpr), int(rect.y() * dpr),
+                    int(math.ceil(rect.width() * dpr)),
+                    int(math.ceil(rect.height() * dpr))
+                    ).intersected(self.cache.rect())
+        if dev.isEmpty():
+            return None
+        img = self.cache.copy(dev)
+        img.setDevicePixelRatio(dpr)
+        src = QPointF(dev.x() / dpr, dev.y() / dpr)
+        size = QSizeF(dev.width() / dpr, dev.height() / dpr)
+        p = QPainter(self.cache)
+        p.setCompositionMode(QPainter.CompositionMode_Clear)
+        p.fillRect(QRectF(src, size), Qt.black)
+        p.end()
+        return Selection(img, None, src, QPointF(0, 0), True)
+
+    def _grab_component(self, pt: QPointF):
+        """Связная область одного цвета под курсором -> Selection (или None)."""
+        dpr = self.cache.devicePixelRatio()
+        W, H = self.cache.width(), self.cache.height()
+        x0, y0 = int(pt.x() * dpr), int(pt.y() * dpr)
+        if not (0 <= x0 < W and 0 <= y0 < H):
+            return None
+        ptr = self.cache.constBits()
+        n = self.cache.byteCount()
+        data = ptr.asstring(n)                 # B, G, R, A (премультиплицировано)
+
+        # начальная точка: сам пиксель или самый плотный рядом (тонкие линии)
+        seed = None
+        if data[(y0 * W + x0) * 4 + 3] >= 60:
+            seed = (x0, y0)
+        else:
+            R = max(3, int(6 * dpr))
+            best = (0, 0)
+            for dy in range(-R, R + 1):
+                y = y0 + dy
+                if not 0 <= y < H:
+                    continue
+                for dx in range(-R, R + 1):
+                    x = x0 + dx
+                    if not 0 <= x < W:
+                        continue
+                    al = data[(y * W + x) * 4 + 3]
+                    if al == 0:
+                        continue
+                    key = (al, -(dx * dx + dy * dy))
+                    if seed is None or key > best:
+                        best, seed = key, (x, y)
+        if seed is None:
+            return None
+
+        sx, sy = seed
+        si = sy * W + sx
+        o = si * 4
+        a0 = data[o + 3]
+        sr = data[o + 2] * 255 // a0
+        sg = data[o + 1] * 255 // a0
+        sb = data[o] * 255 // a0
+
+        visited = bytearray(W * H)
+        visited[si] = 1
+        comp = [si]
+        stack = [si]
+        tol = 60
+        while stack:
+            pi = stack.pop()
+            y, x = divmod(pi, W)
+            for ni in (pi - 1 if x > 0 else -1, pi + 1 if x < W - 1 else -1,
+                       pi - W if y > 0 else -1, pi + W if y < H - 1 else -1):
+                if ni < 0 or visited[ni]:
+                    continue
+                visited[ni] = 1
+                o = ni * 4
+                al = data[o + 3]
+                if al == 0:
+                    continue
+                if al >= 60:                   # «ядро»: сравниваем цвет
+                    if (abs(data[o + 2] * 255 // al - sr) +
+                            abs(data[o + 1] * 255 // al - sg) +
+                            abs(data[o] * 255 // al - sb)) > tol:
+                        continue
+                    stack.append(ni)
+                comp.append(ni)                # краевые (полупрозрачные) — тоже берём, но дальше не идём
+
+        xs = [i % W for i in comp]
+        ys = [i // W for i in comp]
+        minx, maxx, miny, maxy = min(xs), max(xs), min(ys), max(ys)
+        bw, bh = maxx - minx + 1, maxy - miny + 1
+        buf = bytearray(bw * bh * 4)
+        sbuf = bytearray(bw * bh * 4)
+        white = b"\xff\xff\xff\xff"
+        for i, (x, y) in enumerate(zip(xs, ys)):
+            o2 = ((y - miny) * bw + (x - minx)) * 4
+            so = comp[i] * 4
+            buf[o2:o2 + 4] = data[so:so + 4]
+            sbuf[o2:o2 + 4] = white
+        img = QImage(bytes(buf), bw, bh, bw * 4,
+                     QImage.Format_ARGB32_Premultiplied).copy()
+        sil = QImage(bytes(sbuf), bw, bh, bw * 4,
+                     QImage.Format_ARGB32_Premultiplied).copy()
+        img.setDevicePixelRatio(dpr)
+        sil.setDevicePixelRatio(dpr)
+        src = QPointF(minx / dpr, miny / dpr)
+
+        p = QPainter(self.cache)                # вырезаем компоненту из слоя
+        p.setCompositionMode(QPainter.CompositionMode_DestinationOut)
+        p.drawImage(src, sil)
+        p.end()
+        return Selection(img, sil, src, QPointF(0, 0), False)
+
+    def _begin_sel_drag(self, pt: QPointF):
+        self.dragging = True
+        self.drag_start = pt
+        self.drag_off0 = QPointF(self.sel.off)
+        self._update_cursor()
+
+    def _update_sel_region(self, old: QRectF, new: QRectF):
+        self.update(old.united(new).adjusted(-10, -10, 10, 10).toAlignedRect())
+
+    def _hand_press(self, pt: QPointF):
+        if shift_down():                         # выделение прямоугольной области
+            self.selecting = True
+            self.band_start = pt
+            self.band = QRectF(pt, pt)
+            return
+        sel = self._grab_component(pt)
+        if sel is None:
+            return
+        self.sel = sel
+        self._begin_sel_drag(pt)
+        self.update(sel.rect().adjusted(-10, -10, 10, 10).toAlignedRect())
+
+    # --- Shift: прямая линия / квадрат / круг ---
     def _constrain(self, shape: Shape, raw: QPointF) -> QPointF:
         if shape.kind in ("rect", "ellipse") and shift_down():
             a = shape.pts[0]
@@ -273,14 +554,23 @@ class Overlay(QWidget):
 
     def _poll_shift(self):
         c = self.current
-        if c is None or c.kind not in ("rect", "ellipse"):
+        if c is None:
             return
-        new_end = self._constrain(c, self._raw_end)
-        if new_end != c.pts[1]:
+        if c.kind in ("rect", "ellipse"):
+            new_end = self._constrain(c, self._raw_end)
+            if new_end == c.pts[1]:
+                return
             c.pts[1] = new_end
-            d = dirty_rect(c)
-            self.update(d.united(self._dirty_prev))
-            self._dirty_prev = d
+        elif c.kind in ("pen", "arrow"):
+            st = shift_down()
+            if st == c.straight:
+                return
+            c.straight = st
+        else:
+            return
+        d = dirty_rect(c)
+        self.update(d.united(self._dirty_prev))
+        self._dirty_prev = d
 
     # --- ластик: вспомогательное ---
     def _circle_rect(self, pt: QPointF) -> QRect:
@@ -318,6 +608,14 @@ class Overlay(QWidget):
             # в режиме рисования не получало бы мышь.
             p.fillRect(self.rect(), QColor(0, 0, 0, 1))
         p.drawImage(QPointF(0, 0), self.cache)
+
+        if self.sel is not None:
+            p.drawImage(self.sel.src + self.sel.off, self.sel.img)
+            if self.sel.bordered:
+                self._dashed_rect(p, self.sel.rect())
+        if self.band is not None:
+            self._dashed_rect(p, self.band)
+
         if self.current and self.current.kind != "eraser":
             draw_shape(p, self.current)
         if self.drawing and self.tool == "eraser" and self.hover is not None:
@@ -327,6 +625,15 @@ class Overlay(QWidget):
             p.drawEllipse(self.hover, r, r)
             p.setPen(QPen(QColor(0, 0, 0, 220), 1))
             p.drawEllipse(self.hover, r, r)
+
+    @staticmethod
+    def _dashed_rect(p: QPainter, rect: QRectF):
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(255, 255, 255, 230), 1))
+        p.drawRect(rect)
+        pen = QPen(QColor(0, 0, 0, 230), 1, Qt.DashLine)
+        p.setPen(pen)
+        p.drawRect(rect)
 
     def mousePressEvent(self, e):
         if not self.drawing:
@@ -338,6 +645,16 @@ class Overlay(QWidget):
             return
         pt = QPointF(e.pos())
 
+        if self.sel is not None:
+            if self.sel.rect().contains(pt):     # тянем выделенный фрагмент
+                self._begin_sel_drag(pt)
+                return
+            self.commit_selection()
+
+        if self.tool == "hand":
+            self._hand_press(pt)
+            return
+
         if self.tool == "eraser":
             self.current = Shape("eraser", QColor(), self.eraser_size, False, [pt])
             self._paint_on_cache(self.current)
@@ -345,17 +662,33 @@ class Overlay(QWidget):
             self.update(self._circle_rect(pt))
             return
 
-        pts = [pt] if self.tool == "pen" else [pt, pt]
-        self.current = Shape(self.tool, QColor(self.color), self.pen_width,
-                             self.dashed, pts)
+        if self.tool == "laser":
+            self.current = Shape("laser", QColor(255, 30, 50), self.pen_width,
+                                 False, [pt])
+        else:
+            pts = [pt] if self.tool in ("pen", "arrow") else [pt, pt]
+            self.current = Shape(self.tool, QColor(self.color), self.pen_width,
+                                 self.dashed, pts)
         self._raw_end = pt
         self._dirty_prev = dirty_rect(self.current)
-        if self.tool in ("rect", "ellipse"):
+        if self.tool in ("pen", "arrow", "rect", "ellipse"):
             self.shift_timer.start()
         self.update(self._dirty_prev)
 
     def mouseMoveEvent(self, e):
         pt = QPointF(e.pos())
+
+        if self.selecting:
+            old = self.band
+            self.band = QRectF(self.band_start, pt).normalized()
+            self._update_sel_region(old, self.band)
+            return
+        if self.dragging and self.sel is not None:
+            old = self.sel.rect()
+            self.sel.off = self.drag_off0 + (pt - self.drag_start)
+            self._update_sel_region(old, self.sel.rect())
+            return
+
         c = self.current
         if c is None:
             if self.drawing and self.tool == "eraser":
@@ -368,9 +701,14 @@ class Overlay(QWidget):
             self._set_hover(pt)
             return
 
-        if c.kind == "pen":
+        if c.kind in ("pen", "arrow", "laser"):
             c.pts.append(pt)
-            d = dirty_rect(c, last_only=True)
+            full = False
+            if c.kind != "laser":
+                st = shift_down()
+                full = st or st != c.straight
+                c.straight = st
+            d = dirty_rect(c, last_only=not full)
         else:
             self._raw_end = pt
             c.pts[1] = self._constrain(c, pt)
@@ -379,10 +717,34 @@ class Overlay(QWidget):
         self._dirty_prev = d
 
     def mouseReleaseEvent(self, e):
+        if e.button() != Qt.LeftButton:
+            return
+
+        if self.selecting:
+            self.selecting = False
+            band, self.band = self.band, None
+            self.update(band.adjusted(-4, -4, 4, 4).toAlignedRect())
+            if band.width() >= 3 and band.height() >= 3:
+                sel = self._lift_rect(band)
+                if sel is not None:
+                    self.sel = sel
+                    self.update(sel.rect().adjusted(-10, -10, 10, 10).toAlignedRect())
+            return
+        if self.dragging:
+            self.dragging = False
+            self._update_cursor()
+            if self.sel is not None and not self.sel.bordered:
+                self.commit_selection()          # компонента — сразу фиксируем
+            return
+
         c = self.current
-        if c is None or e.button() != Qt.LeftButton:
+        if c is None:
             return
         self.shift_timer.stop()
+        if c.kind == "laser":                    # лазер исчезает сразу
+            self.current = None
+            self.update(dirty_rect(c).united(self._dirty_prev))
+            return
         if c.kind != "eraser":
             self._paint_on_cache(c)
         self.shapes.append(c)
@@ -396,6 +758,7 @@ class Overlay(QWidget):
 
     # --- экспорт ---
     def export_pdf(self, path: str):
+        self.commit_selection()
         W, H = float(self.width()), float(self.height())
         printer = QPrinter(QPrinter.HighResolution)
         printer.setOutputFormat(QPrinter.PdfFormat)
@@ -414,7 +777,7 @@ class Overlay(QWidget):
                           (page.height() - H * k) / 2)
         painter.scale(k, k)
         for s in self.shapes:
-            draw_shape(painter, s, white_erase=True)  # фон белый → ластик белым
+            draw_shape(painter, s, export=True)  # фон белый → ластик белым
         painter.end()
 
 
@@ -427,12 +790,12 @@ ACTIONS = [
     ("undo",        "Отменить",            "Ctrl+Alt+Z", "global"),
     ("clear",       "Очистить всё",        "Ctrl+Alt+X", "global"),
     ("tool_pen",    "Ручка",               "P", "drawing"),
-    ("tool_line",   "Линия",               "L", "drawing"),
     ("tool_arrow",  "Стрелка",             "A", "drawing"),
     ("tool_rect",   "Прямоугольник",       "R", "drawing"),
     ("tool_ellipse", "Эллипс",             "E", "drawing"),
-    ("tool_circle", "Окружность",          "C", "drawing"),
     ("tool_eraser", "Ластик",              "X", "drawing"),
+    ("tool_hand",   "Рука",                "H", "drawing"),
+    ("tool_laser",  "Лазер",               "L", "drawing"),
     ("dash",        "Пунктир вкл/выкл",    "D", "drawing"),
 ]
 
@@ -649,9 +1012,17 @@ PALETTE = [
     "#ff00ff", "#ff0088", "#ff8888", "#ffcc88", "#88ff88", "#88ccff",
 ]
 
-TOOLS = [("pen", "✏ Ручка"), ("line", "╱ Линия"), ("arrow", "➜ Стрелка"),
-         ("rect", "▭ Прямоуг."), ("ellipse", "⬭ Эллипс"),
-         ("circle", "◯ Окружн."), ("eraser", "🧽 Ластик")]
+TOOLS = [("pen", "✏ Ручка"), ("arrow", "➜ Стрелка"), ("rect", "▭ Прямоуг."),
+         ("ellipse", "⬭ Эллипс"), ("eraser", "🧽 Ластик"), ("hand", "✋ Рука"),
+         ("laser", "🔴 Лазер")]
+
+
+class UpdateBridge(QObject):
+    """Сигналы из фоновых потоков в основной поток."""
+    checked = pyqtSignal(object)      # dict релиза или None
+    failed = pyqtSignal(str)
+    progress = pyqtSignal(int)
+    downloaded = pyqtSignal(str)
 
 
 class Panel(QWidget):
@@ -660,7 +1031,17 @@ class Panel(QWidget):
         self.ov = overlay
         self.hotkeys: HotkeyManager = None
         self.setWindowTitle("QuickDraws")
+        self.setWindowIcon(QIcon(resource_path("icon.png")))
         self.setWindowFlags(Qt.Window | Qt.WindowStaysOnTopHint)
+        self.settings = QSettings("QuickDraws", "QuickDraws")
+        self.bridge = UpdateBridge()
+        self.bridge.checked.connect(self.on_update_checked)
+        self.bridge.failed.connect(self.on_update_failed)
+        self.bridge.progress.connect(self.on_update_progress)
+        self.bridge.downloaded.connect(self.on_update_downloaded)
+        self._upd_busy = False
+        self._upd_manual = False
+        self._upd_downloading = False
 
         root = QVBoxLayout(self)
         root.setSizeConstraint(QLayout.SetFixedSize)
@@ -684,6 +1065,12 @@ class Panel(QWidget):
             self.tool_buttons[key] = b
             grid.addWidget(b, i // 3, i % 3)
         root.addLayout(grid)
+
+        hint = QLabel("Shift: ручка/стрелка — прямая, прямоугольник/эллипс — "
+                      "квадрат/круг, рука — выделение области")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#666; font-size:11px;")
+        root.addWidget(hint)
 
         # толщина + пунктир
         row = QHBoxLayout()
@@ -737,6 +1124,20 @@ class Panel(QWidget):
         b = QPushButton("⌨ Горячие клавиши…")
         b.clicked.connect(self.open_hotkeys)
         root.addWidget(b)
+
+        row = QHBoxLayout()
+        self.btn_update = QPushButton("⟳ Проверить обновления")
+        self.btn_update.clicked.connect(lambda: self.check_updates(True))
+        row.addWidget(self.btn_update, 1)
+        root.addLayout(row)
+        self.chk_auto = QCheckBox("Проверять обновления при запуске")
+        self.chk_auto.setChecked(self.settings.value("update/auto", "true") != "false")
+        self.chk_auto.toggled.connect(
+            lambda v: self.settings.setValue("update/auto", "true" if v else "false"))
+        root.addWidget(self.chk_auto)
+        self.lbl_version = QLabel(f"Версия {__version__}")
+        self.lbl_version.setStyleSheet("color:#666; font-size:11px;")
+        root.addWidget(self.lbl_version)
 
         self.status = QLabel()
         self.status.setWordWrap(True)
@@ -797,10 +1198,8 @@ class Panel(QWidget):
         self.refresh_labels()
 
     def select_tool(self, key: str):
-        self.ov.tool = key
+        self.ov.set_tool(key)
         self.tool_buttons[key].setChecked(True)
-        if key != "eraser":
-            self.ov._set_hover(None)
 
     def toggle_dash(self):
         self.chk_dash.toggle()
@@ -852,6 +1251,104 @@ class Panel(QWidget):
                 except Exception as ex:  # noqa
                     QMessageBox.critical(self, "Ошибка", str(ex))
 
+    # --- обновления ---
+    def check_updates(self, manual: bool):
+        if self._upd_busy:
+            return
+        self._upd_busy = True
+        self._upd_manual = manual
+        self.btn_update.setEnabled(False)
+        self.lbl_version.setText("Проверка обновлений…")
+
+        def work():
+            try:
+                info = updater.fetch_latest()
+                info["newer"] = updater.is_newer(info["version"], __version__)
+                self.bridge.checked.emit(info)
+            except updater.NoRelease:
+                self.bridge.checked.emit(None)
+            except Exception as ex:  # noqa
+                self.bridge.failed.emit(f"Не удалось проверить обновления: {ex}")
+        threading.Thread(target=work, daemon=True).start()
+
+    def _finish_update_ui(self):
+        self._upd_busy = False
+        self._upd_downloading = False
+        self.btn_update.setEnabled(True)
+        self.lbl_version.setText(f"Версия {__version__}")
+
+    def on_update_checked(self, info):
+        self._finish_update_ui()
+        if not info or not info.get("newer"):
+            if self._upd_manual:
+                with self.passthrough():
+                    QMessageBox.information(self, "QuickDraws",
+                                            f"У вас последняя версия ({__version__}).")
+            return
+        notes = info["notes"][:700] + ("…" if len(info["notes"]) > 700 else "")
+        can_install = updater.is_frozen() and bool(info["url"])
+        text = f"Доступна версия {info['version']} (у вас {__version__})."
+        if notes:
+            text += f"\n\nЧто нового:\n{notes}"
+        text += ("\n\nПриложение перезапустится, нарисованное будет потеряно. Обновить сейчас?"
+                 if can_install else "\n\nОткрыть страницу загрузки?")
+        with self.passthrough():
+            ok = QMessageBox.question(self, "Доступно обновление", text,
+                                      QMessageBox.Yes | QMessageBox.No) == QMessageBox.Yes
+        if not ok:
+            return
+        if not can_install:
+            QDesktopServices.openUrl(QUrl(info["page"]))
+            return
+        self.start_download(info)
+
+    def start_download(self, info):
+        folder = os.path.dirname(updater.exe_path())
+        if not updater.can_write_dir(folder):
+            with self.passthrough():
+                QMessageBox.warning(
+                    self, "QuickDraws",
+                    f"Нет прав на запись в папку:\n{folder}\n\n"
+                    "Переместите QuickDraws.exe в папку, где вы можете писать "
+                    "(например, в «Документы»), либо скачайте обновление вручную.")
+            QDesktopServices.openUrl(QUrl(info["page"]))
+            return
+        self._upd_busy = True
+        self._upd_downloading = True
+        self.btn_update.setEnabled(False)
+        self.lbl_version.setText("Скачивание обновления… 0%")
+
+        def work():
+            try:
+                path = updater.download(info, updater.new_file_path(),
+                                        self.bridge.progress.emit)
+                self.bridge.downloaded.emit(path)
+            except Exception as ex:  # noqa
+                self.bridge.failed.emit(f"Не удалось скачать обновление: {ex}")
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_update_progress(self, pct: int):
+        self.lbl_version.setText(f"Скачивание обновления… {pct}%")
+
+    def on_update_downloaded(self, path: str):
+        try:
+            updater.apply_update(path)
+            updater.restart()
+        except Exception as ex:  # noqa
+            self._finish_update_ui()
+            with self.passthrough():
+                QMessageBox.critical(self, "QuickDraws",
+                                     f"Не удалось установить обновление: {ex}")
+            return
+        QApplication.quit()
+
+    def on_update_failed(self, msg: str):
+        was_manual = self._upd_manual or self._upd_downloading
+        self._finish_update_ui()
+        if was_manual:
+            with self.passthrough():
+                QMessageBox.warning(self, "QuickDraws", msg)
+
     def closeEvent(self, e):
         QApplication.quit()
         e.accept()
@@ -860,7 +1357,14 @@ class Panel(QWidget):
 def main():
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
+    if IS_WIN:   # чтобы на панели задач была иконка приложения, а не Python
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("QuickDraws.App")
+        except Exception:  # noqa
+            pass
     app = QApplication(sys.argv)
+    app.setWindowIcon(QIcon(resource_path("icon.png")))
+    updater.cleanup_old()
 
     overlay = Overlay()
     overlay.start()
@@ -883,6 +1387,8 @@ def main():
 
     panel.show()
     panel.raise_()
+    if panel.chk_auto.isChecked():
+        QTimer.singleShot(3000, lambda: panel.check_updates(False))
     sys.exit(app.exec_())
 
 
