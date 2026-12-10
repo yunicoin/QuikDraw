@@ -19,19 +19,32 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Set version from tag (v1.2.3 -> 1.2.3)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $v = "${{ github.ref_name }}".TrimStart("v")
+          Set-Content -Path version.py -Value "__version__ = `"$v`"" -Encoding ascii
+          Get-Content version.py
+
       - name: Install dependencies
         run: pip install -r requirements-build.txt
 
       - name: Build
-        run: pyinstaller --noconfirm --clean --onefile --windowed --name QuickDraws main.py
+        run: >
+          pyinstaller --noconfirm --clean --onefile --windowed
+          --name QuickDraws --icon icon.ico
+          --add-data "icon.ico;." --add-data "icon.png;."
+          main.py
 
       - uses: actions/upload-artifact@v4
         with:
           name: QuickDraws-windows
           path: dist/QuickDraws.exe
 
-      - name: Attach to release (only for tags like v1.0)
+      - name: Attach to release (only for tags like v1.0.1)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: dist/QuickDraws.exe
+          generate_release_notes: true
