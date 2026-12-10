@@ -9,7 +9,7 @@ call .venv\Scripts\activate.bat
 python -m pip install --upgrade pip
 pip install -r requirements-build.txt || goto :err
 
-pyinstaller --noconfirm --clean --onefile --windowed --name QuickDraws main.py || goto :err
+pyinstaller --noconfirm --clean --onefile --windowed --name QuickDraws --icon icon.ico --add-data "icon.ico;." --add-data "icon.png;." main.py || goto :err
 
 echo.
 echo Готово: dist\QuickDraws.exe
